@@ -29,7 +29,7 @@ function out($data, $code = 200) {
     echo json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
     exit;
 }
-function fail($msg, $code = 400) { out(['ok' => false, 'error' => $msg], $code); }
+function fail($msg, $code = 400, $extra = []) { out(['ok' => false, 'error' => $msg] + $extra, $code); }
 
 function ctl($args, $timeout = 120, $env = []) {
     global $CTL;
@@ -97,6 +97,10 @@ function local_suffixes() {
     }
     return array_unique($sfx);
 }
+// IPv4 addresses a name resolves to. Kept separate so tools/test-host-check.sh can stub DNS.
+if (!function_exists('resolve_ipv4')) {
+    function resolve_ipv4($host) { $a = @gethostbynamel($host); return is_array($a) ? $a : []; }
+}
 // Is this Host header really this NAS? Guards against DNS rebinding, where a page on
 // attacker.example re-points its own name at the NAS: such requests always carry a
 // public DNS name. (The dashboard login cookie is the main barrier; this is extra.)
@@ -107,6 +111,16 @@ function host_matches($host) {
     if ($host !== '' && strpos($host, '.') === false && preg_match('/^[a-z0-9-]+$/', $host)) return true;
     $names = own_names();
     if (in_array($host, $names, true)) return true;
+    // OS5 firmware sends every browser to https://device-local-<device id>.remotewd.com:8543/,
+    // a name WD registers per device that points at the NAS's LAN address. WD, not a
+    // third party, controls that zone; accept the name only while it still resolves to
+    // one of this NAS's own addresses (anything else, e.g. a relay name, stays refused).
+    // Loopback never counts: WD registers the LAN address, and 127.x would be the
+    // visitor's own machine, not this NAS.
+    if (preg_match('/^device-local-[0-9a-f-]+\.remotewd\.com$/D', $host)) {
+        $ips = array_filter(resolve_ipv4($host), function ($ip) { return strpos($ip, '127.') !== 0; });
+        return (bool)array_intersect($ips, $names);
+    }
     // "<this-nas>.<local or tailnet suffix>", e.g. mycloud.lan, mycloud.attlocal.net, nas-2.tailxxxx.ts.net
     if (!preg_match('/^([^.]+)\.(.+)$/', $host, $m) || !in_array($m[1], $names, true)) return false;
     return in_array($m[2], local_suffixes(), true) || (bool)preg_match('/^[a-z0-9-]+\.ts\.net$/', $m[2]);
@@ -149,7 +163,7 @@ if ($mutating) {
     // names that really are this NAS: any of its interface addresses (LAN, Tailscale)
     // or its hostname. Note: the dashboard proxies to Apache on 127.0.0.1, so
     // SERVER_ADDR alone is not enough.
-    if (!host_matches($host)) fail("This page was opened as '" . preg_replace('/[^A-Za-z0-9.:\[\]-]/', '', $host) . "', which the app does not recognise as this NAS. Open the dashboard via the NAS's IP address (e.g. http://192.168.1.10/) or its plain hostname instead, and please report the name you used at github.com/la32094uf/mycloud-tailscale/issues.", 403);
+    if (!host_matches($host)) fail("This page was opened as '" . preg_replace('/[^A-Za-z0-9.:\[\]-]/', '', $host) . "', which the app does not recognise as this NAS. Open the dashboard via the NAS's IP address (e.g. http://192.168.1.10/) or its plain hostname instead, and please report the name you used at github.com/la32094uf/mycloud-tailscale/issues.", 403, ['reason' => 'host']);
 }
 
 switch ($action) {
