@@ -13,6 +13,7 @@
 #ts-app .ts-green { background: #2e9e5b; } #ts-app .ts-orange { background: #e08a1e; }
 #ts-app .ts-blue { background: #0097e6; } #ts-app .ts-gray { background: #9aa5b1; }
 #ts-app .ts-warn { color: #b7791f; }
+#ts-app .ts-error-msg { margin: 0 0 10px; padding: 8px 10px; border-left: 4px solid #c0392b; background: #fde8e8; color: #5f1b17; font-size: 13px; word-break: break-word; }
 #ts-app .ts-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 #ts-app .ts-btn { border: 1px solid #b8c2cc; background: linear-gradient(#fff, #e9edf1); color: #2f3b47; padding: 6px 14px; border-radius: 3px; cursor: pointer; font-size: 13px; }
 #ts-app .ts-btn:hover:not(:disabled) { background: linear-gradient(#fff, #dde3e9); }
