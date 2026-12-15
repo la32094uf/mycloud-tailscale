@@ -32,7 +32,15 @@
     return fetch(url, opts).then(function (r) {
       return r.text().then(function (txt) {
         var j; try { j = JSON.parse(txt); } catch (e) { throw new Error('Unexpected reply (' + r.status + '): ' + txt.slice(0, 200)); }
-        if (!j.ok && j.error) throw new Error(j.error);
+        if (!j.ok && j.error) {
+          // The host check refuses every change made from this address, so say so where it
+          // stays visible instead of only in the short-lived toast.
+          if (j.reason === 'host') {
+            setBanner('host', '<strong>Changes are refused.</strong> ' + esc(j.error), true);
+            try { $('ts-banner').scrollIntoView({ block: 'nearest' }); } catch (e) { /* old browsers */ }
+          }
+          throw new Error(j.error);
+        }
         return j;
       });
     });
@@ -95,14 +103,17 @@
   });
 
   // ---- login ------------------------------------------------------------
+  // Login errors also stay next to the buttons: the toast disappears after a few seconds.
+  function loginMsg(msg) { var m = $('ts-login-msg'); m.textContent = msg || ''; m.style.display = msg ? '' : 'none'; }
   $('ts-login-btn').addEventListener('click', function () {
     var key = $('ts-authkey').value.trim();
     if (!/^tskey-/.test(key)) { toast('Paste a Tailscale auth key first (starts with tskey-).', true); return; }
-    busy(true); toast('Connecting… this can take up to a minute.');
+    busy(true); loginMsg(''); toast('Connecting… this can take up to a minute.');
     api('login', { authkey: key }).then(function (r) {
       $('ts-authkey').value = '';
       toast(r.ok ? 'Connected to Tailscale.' : ('Login failed: ' + r.output), !r.ok);
-    }).catch(function (e) { toast(e.message, true); })
+      if (!r.ok) loginMsg('Login failed: ' + r.output);
+    }).catch(function (e) { toast(e.message, true); loginMsg(e.message); })
       .then(function () { busy(false); return loadStatus(); });
   });
 
@@ -111,7 +122,7 @@
     $('ts-loginurl').innerHTML = '<a href="' + esc(url) + '" target="_blank" rel="noopener">' + esc(url) + '</a><br><small>Open the link, approve the machine, then press Refresh.</small>';
   }
   $('ts-loginurl-btn').addEventListener('click', function () {
-    busy(true); $('ts-loginurl').textContent = 'Requesting login link…';
+    busy(true); loginMsg(''); $('ts-loginurl').textContent = 'Requesting login link…';
     api('login_url', {}).then(function (r) {
       if (r.url) { showLoginUrl(r.url); return; }
       if (/already connected/.test(r.output || '')) { $('ts-loginurl').textContent = 'Already connected. Log out first to switch tailnet.'; return; }
@@ -125,7 +136,7 @@
           else if (++tries > 30) { clearInterval(urlPoll); $('ts-loginurl').textContent = 'No link received. Check the log below.'; }
         });
       }, 2000);
-    }).catch(function (e) { toast(e.message, true); $('ts-loginurl').textContent = ''; })
+    }).catch(function (e) { toast(e.message, true); $('ts-loginurl').textContent = ''; loginMsg(e.message); })
       .then(function () { busy(false); });
   });
 

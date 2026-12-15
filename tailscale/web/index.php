@@ -50,6 +50,7 @@ if (preg_match('/^Version:\s*(\S+)/m', @file_get_contents(dirname(dirname(realpa
           <button class="ts-btn ts-secondary" id="ts-loginurl-btn">Get a browser login link instead</button>
           <span id="ts-loginurl"></span>
         </div>
+        <p class="ts-error-msg" id="ts-login-msg" role="alert" style="display:none"></p>
       </div>
     </div>
   </div>
