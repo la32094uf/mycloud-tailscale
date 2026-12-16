@@ -60,6 +60,7 @@ APP_RELEASES_URL="https://github.com/la32094uf/mycloud-tailscale/releases"
 APP_UPDATE_STATUS="$CONF_DIR/app_update.status"   # outside tmp/ and the app dir: survives the reinstall
 APP_UPLOAD_DIR="/usr/local/apps_upload"
 ALERT_CODE_APP_UPDATE=1501   # My Cloud alert "App Update Available", %1 = text
+ALERT_LIST=/usr/local/config/alert.xml   # the alerts that are showing under the bell
 MAX_LOG_BYTES=5000000
 
 # Refuse to run with a nonsensical layout (protects every rm below).
@@ -201,6 +202,16 @@ cmd_weblinks() { # CenterType=1 apps are served from /var/www/apps/<name>; /var/
 cmd_start() {
     load_settings
     cmd_weblinks
+    # After an app update this is the first thing the new version runs: take away
+    # the "new app version" alert when it has just been installed.
+    nv="$(notify_state LAST_APP_NOTIFIED_VERSION)"
+    if [ -n "$nv" ] && ! version_gt "$nv" "$(app_version)"; then
+        # Versions up to 1.0.22 did not record which alert was showing: recognise it by its text.
+        if ! grep -q "^ALERT_OPEN=" "$NOTIFY_STATE" 2>/dev/null && grep -q "Tailscale app $nv is out" "$ALERT_LIST" 2>/dev/null; then
+            notify_state_set ALERT_OPEN app
+        fi
+        alert_resolve app
+    fi
     # Never start a daemon while another process is swapping bin/ (the updater itself may call us).
     if lock_held && [ "$(cat "$UPDATE_LOCK/pid" 2>/dev/null)" != "$$" ]; then echo "update in progress"; return 0; fi
     if ! [ -x "$TSD" ]; then
@@ -286,7 +297,10 @@ cmd_login() {
     rm -f "$keyfile"
     log "login rc=$rc: $(echo "$out" | tail -3 | tr '\n' ' ')"
     echo "$out"
-    [ $rc -eq 0 ] && apply_serve      # the serve setting does not survive a logout
+    if [ $rc -eq 0 ]; then
+        apply_serve                   # the serve setting does not survive a logout
+        alert_resolve login           # a "logged out" alert is no longer true
+    fi
     return $rc
 }
 cmd_login_url() {
@@ -306,7 +320,7 @@ cmd_login_url() {
     echo "pending"
 }
 cmd_login_url_poll() {
-    if [ "$(backend_state)" = Running ]; then rm -f "$LOGIN_OUT"; load_settings; apply_serve; echo "connected"; return 0; fi
+    if [ "$(backend_state)" = Running ]; then rm -f "$LOGIN_OUT"; load_settings; apply_serve; alert_resolve login; echo "connected"; return 0; fi
     url="$(grep -o 'https://login.tailscale.com/[A-Za-z0-9/_-]*' "$LOGIN_OUT" 2>/dev/null | head -1)"
     [ -n "$url" ] && echo "$url" || echo "pending"
 }
@@ -476,6 +490,7 @@ do_update() {
         return 1
     fi
     [ "$(notify_state SKIP_VERSION)" = "$want" ] && notify_state_set SKIP_VERSION ""
+    alert_resolve tailscale           # a reminder to update is no longer true
     ustat done "Updated ${cur:-nothing} → $(installed_version)"
 }
 cmd_update_bg() {
@@ -652,7 +667,8 @@ send_alert() { # send_alert "text"  (leading space: the firmware pastes %1 right
         # The firmware merges repeated alerts with the same code and then drops the
         # new text, so clear our previous one first: the newest message wins.
         fireAlert -a "$ALERT_CODE_APP_UPDATE" -x >/dev/null 2>&1
-        fireAlert -a "$ALERT_CODE_APP_UPDATE" -p " $msg" -f
+        fireAlert -a "$ALERT_CODE_APP_UPDATE" -p " $msg" -f || return 1
+        notify_state_set ALERT_OPEN info
     elif command -v sendAlert.sh >/dev/null 2>&1; then
         sendAlert.sh "$ALERT_CODE_APP_UPDATE" " $msg"
     else
@@ -686,12 +702,13 @@ notify_login_check() {
     state="$(backend_state)"
     if [ "$state" = Running ]; then
         notify_state_set LAST_CONNECTED "$now"
-        exp="$(key_expiry_epoch)" || return 0
+        alert_resolve login
+        exp="$(key_expiry_epoch)" || { alert_resolve expiry; return 0; }
         left=$(( (exp - now) / 86400 ))
-        [ "$left" -le 7 ] || return 0
+        [ "$left" -le 7 ] || { alert_resolve expiry; return 0; }
         last="$(num "$(notify_state LAST_EXPIRY_NOTIFIED)")"
         [ $((now - last)) -ge 86400 ] || return 0
-        alert_once "Tailscale: machine key of this NAS expires in $left day(s). Log in again via Apps / Tailscale or disable key expiry." \
+        alert_once expiry "Tailscale: machine key of this NAS expires in $left day(s). Log in again via Apps / Tailscale or disable key expiry." \
             && notify_state_set LAST_EXPIRY_NOTIFIED "$now" && log "notified: key expires in $left days"
         return 0
     fi
@@ -702,14 +719,33 @@ notify_login_check() {
     [ $((now - last)) -ge 86400 ] || return 0
     if [ "$state" = NeedsMachineAuth ]; then why="Tailscale on this NAS waits for approval in the Tailscale admin console (Machines)."
     else why="Tailscale on this NAS is logged out. Log in again via Apps / Tailscale on the dashboard."; fi
-    alert_once "$why" && notify_state_set LAST_LOGIN_NOTIFIED "$now" && log "notified: not connected ($state)"
+    alert_once login "$why" && notify_state_set LAST_LOGIN_NOTIFIED "$now" && log "notified: not connected ($state)"
     return 0
 }
 # One alert per round. The firmware keeps a single alert per code, so we clear ours
 # before sending (see send_alert); a second alert in the same round would erase the
 # first. What is deferred is not marked as sent and comes up again next round.
 ALERT_SENT=0
-alert_once() { [ "$ALERT_SENT" = 1 ] && return 2; send_alert "$1" || return 1; ALERT_SENT=1; }
+# alert_once KIND TEXT. KIND (login, expiry, tailscale, app) is remembered, so the
+# alert can be taken away again once it no longer applies (see alert_resolve).
+alert_once() {
+    [ "$ALERT_SENT" = 1 ] && return 2
+    send_alert "$2" || return 1
+    ALERT_SENT=1; notify_state_set ALERT_OPEN "$1"
+}
+# alert_resolve KIND: our alert of this kind is showing and its reason is gone (the
+# update was installed, the NAS is connected again): remove it from the bell list.
+# Results of automatic updates are of kind "info" and stay until the user reads them.
+alert_resolve() {
+    [ "$(notify_state ALERT_OPEN)" = "$1" ] || return 0
+    notify_state_set ALERT_OPEN ""
+    command -v fireAlert >/dev/null 2>&1 || return 0
+    # Already dismissed by the user: leave the list alone, the firmware uses the
+    # same alert code for updates of its own apps.
+    if [ -f "$ALERT_LIST" ] && ! grep -q "Tailscale" "$ALERT_LIST" 2>/dev/null; then return 0; fi
+    fireAlert -a "$ALERT_CODE_APP_UPDATE" -x >/dev/null 2>&1
+    log "alert cleared: $1 no longer applies"
+}
 
 # Tailscale itself: automatic update, or a reminder. Uses now, auto, interval, ui.
 notify_tailscale_check() {
@@ -720,9 +756,9 @@ notify_tailscale_check() {
     # mentioned in an alert, so one seen while still up to date is not forgotten.
     [ -n "$bulletin" ] && [ -z "$last_bulletin" ] && { notify_state_set LAST_BULLETIN "$bulletin"; last_bulletin="$bulletin"; }
     new_bulletin=false; [ -n "$bulletin" ] && [ "$bulletin" != "$last_bulletin" ] && new_bulletin=true
-    if [ "$lat" = "$cur" ]; then echo "up to date ($cur)"; return 0; fi
+    if [ "$lat" = "$cur" ]; then alert_resolve tailscale; echo "up to date ($cur)"; return 0; fi
     # Installed version newer than the channel's latest (unstable build, channel switched): nothing to do.
-    if [ -n "$cur" ] && ! version_gt "$lat" "$cur"; then echo "installed $cur is newer than $lat"; return 0; fi
+    if [ -n "$cur" ] && ! version_gt "$lat" "$cur"; then alert_resolve tailscale; echo "installed $cur is newer than $lat"; return 0; fi
     # Automatic Tailscale updates: install a newer release right away and report the result.
     if [ "$auto" = true ] && [ -n "$cur" ]; then
         if [ "$lat" = "$(notify_state SKIP_VERSION)" ]; then echo "automatic update to $lat skipped: it was rolled back or did not start before"; return 0; fi
@@ -756,7 +792,7 @@ notify_tailscale_check() {
     fi
     [ -z "$reason" ] && { echo "update $cur -> $lat available, reminder not due yet"; return 0; }
     text="Tailscale $lat is out (NAS has ${cur:-?}). Open Apps / Tailscale and press Update now. $reason"
-    alert_once "$text"; arc=$?
+    alert_once tailscale "$text"; arc=$?
     if [ $arc -eq 0 ]; then
         notify_state_set LAST_NOTIFIED "$now"; notify_state_set LAST_NOTIFIED_VERSION "$lat"
         [ -n "$bulletin" ] && notify_state_set LAST_BULLETIN "$bulletin"
@@ -768,10 +804,11 @@ notify_tailscale_check() {
 # This app itself: a newer package on GitHub gets its own reminder at the same cadence.
 notify_app_check() {
     acur="$(app_version)"; alat="$(latest_app_version)"
-    [ -n "$alat" ] && version_gt "$alat" "$acur" || return 0
+    [ -n "$alat" ] || return 0
+    version_gt "$alat" "$acur" || { alert_resolve app; return 0; }
     alast="$(num "$(notify_state LAST_APP_NOTIFIED)")"
     if [ $((now - alast)) -ge "$interval" ] || [ "$(notify_state LAST_APP_NOTIFIED_VERSION)" != "$alat" ]; then
-        if alert_once "Tailscale app $alat is out (you have $acur). Open Apps / Tailscale on the dashboard and press Update app."; then
+        if alert_once app "Tailscale app $alat is out (you have $acur). Open Apps / Tailscale on the dashboard and press Update app."; then
             notify_state_set LAST_APP_NOTIFIED "$now"; notify_state_set LAST_APP_NOTIFIED_VERSION "$alat"
             log "notified app update $acur -> $alat"; echo "notified: Tailscale app $alat is out"
         fi

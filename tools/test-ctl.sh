@@ -536,6 +536,53 @@ check "uninstall removes the dashboard links" test ! -e /var/www/apps/tailscale
 eq "no daemon after uninstall" "$(daemons)" 0
 eq "no loop after uninstall" "$(loops)" 0
 
+echo "== 13. alerts are taken away once they no longer apply"
+up_and_running; quiet_loop; set_latest stable "$V2"
+$CTL notify-check >/dev/null 2>&1
+has "the kind of the open alert is remembered" "$(cat $CONF/notify.state)" "ALERT_OPEN=tailscale"
+$CTL update >/dev/null 2>&1; quiet_loop
+eq "installing the update takes its reminder away" "$(tail -1 $FAKE/alerts.log)" "CLEAR"
+hasnt "and it is forgotten" "$(cat $CONF/notify.state)" "ALERT_OPEN=tailscale"
+set_app_latest 9.9.9; $CTL notify-check >/dev/null 2>&1
+has "an app alert is showing" "$(tail -1 $FAKE/alerts.log)" "ALERT| Tailscale app 9.9.9 is out"
+sed -i "s/^Version:.*/Version:            9.9.9/" "$APP/apkg.rc"; $CTL start >/dev/null 2>&1; quiet_loop
+eq "the first start of the updated app takes its alert away" "$(tail -1 $FAKE/alerts.log)" "CLEAR"
+sed -i "s/^Version:.*/Version:            $APPV/" "$APP/apkg.rc"; set_app_latest "$APPV"
+echo NeedsLogin > "$FAKE/backend"; $CTL notify-check >/dev/null 2>&1
+has "a logged-out alert is showing" "$(tail -1 $FAKE/alerts.log)" "is logged out"
+TS_AUTHKEY="$GOODKEY" $CTL login >/dev/null 2>&1
+eq "logging in takes the logged-out alert away" "$(tail -1 $FAKE/alerts.log)" "CLEAR"
+date -u -d "@$(( $(date +%s) + 3*86400 + 600 ))" +%Y-%m-%dT%H:%M:%SZ > "$FAKE/keyexpiry"; $CTL notify-check >/dev/null 2>&1
+has "a key-expiry alert is showing" "$(tail -1 $FAKE/alerts.log)" "expires in 3 day"
+rm -f "$FAKE/keyexpiry"; $CTL notify-check >/dev/null 2>&1
+eq "disabling key expiry takes that alert away" "$(tail -1 $FAKE/alerts.log)" "CLEAR"
+setting TS_AUTO_UPDATE 1; set_latest stable "$V3"; $CTL notify-check >/dev/null 2>&1; quiet_loop
+has "the result of an automatic update is reported" "$(tail -1 $FAKE/alerts.log)" "updated automatically"
+$CTL notify-check >/dev/null 2>&1; quiet_loop
+has "and stays until it is read" "$(tail -1 $FAKE/alerts.log)" "updated automatically"
+: > "$FAKE/alerts.log"; rm -f "$CONF/notify.state"; $CTL notify-check >/dev/null 2>&1; $CTL start >/dev/null 2>&1; quiet_loop
+eq "nothing is cleared when no alert of ours is open" "$(grep -c CLEAR $FAKE/alerts.log)" 0
+# The user dismissed our alert by hand; the bell list now only holds one of the firmware itself.
+echo NeedsLogin > "$FAKE/backend"; $CTL notify-check >/dev/null 2>&1
+mkdir -p /usr/local/config; echo "<config><item><alertCode>1501</alertCode><parameter>Plex 2.0</parameter></item></config>" > /usr/local/config/alert.xml
+: > "$FAKE/alerts.log"; TS_AUTHKEY="$GOODKEY" $CTL login >/dev/null 2>&1
+eq "an alert the user already dismissed is not cleared again" "$(grep -c CLEAR $FAKE/alerts.log)" 0
+hasnt "but it is forgotten" "$(cat $CONF/notify.state)" "ALERT_OPEN=login"
+echo NeedsLogin > "$FAKE/backend"; rm -f "$CONF/notify.state"; echo "LAST_CONNECTED=1" > "$CONF/notify.state"; $CTL notify-check >/dev/null 2>&1
+echo "<config><item><alertCode>1501</alertCode><parameter>Tailscale on this NAS is logged out.</parameter></item></config>" > /usr/local/config/alert.xml
+: > "$FAKE/alerts.log"; TS_AUTHKEY="$GOODKEY" $CTL login >/dev/null 2>&1
+eq "an alert of ours that is still in the list is cleared" "$(grep -c CLEAR $FAKE/alerts.log)" 1
+# Coming from a version that did not record its alerts (up to 1.0.22).
+quiet_loop; printf 'LAST_CONNECTED=1\nLAST_APP_NOTIFIED=1\nLAST_APP_NOTIFIED_VERSION=%s\n' "$APPV" > "$CONF/notify.state"
+echo "<config><item><alertCode>1501</alertCode><parameter>Tailscale app $APPV is out (you have 1.0.0). Open Apps</parameter></item></config>" > /usr/local/config/alert.xml
+: > "$FAKE/alerts.log"; $CTL start >/dev/null 2>&1; quiet_loop
+eq "an alert left by an older version is cleared after the update" "$(grep -c CLEAR $FAKE/alerts.log)" 1
+printf 'LAST_CONNECTED=1\nLAST_APP_NOTIFIED=1\nLAST_APP_NOTIFIED_VERSION=%s\n' "$APPV" > "$CONF/notify.state"
+echo "<config><item><alertCode>1501</alertCode><parameter>Plex 2.0</parameter></item></config>" > /usr/local/config/alert.xml
+: > "$FAKE/alerts.log"; $CTL start >/dev/null 2>&1; quiet_loop
+eq "but nothing is cleared when that alert is not in the list" "$(grep -c CLEAR $FAKE/alerts.log)" 0
+rm -f /usr/local/config/alert.xml
+
 echo
 echo "== $pass passed, $failed failed"
 [ "$failed" -eq 0 ]

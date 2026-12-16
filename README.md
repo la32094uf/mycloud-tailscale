@@ -35,7 +35,8 @@ DL2100, Mirror Gen2) with a settings page inside the My Cloud dashboard.
     tailnet (logged out or machine key expired) or the machine key expires
     within a week, and an alert when a newer version of this app is on GitHub.
     At most one alert per check, the most urgent first. Logging out yourself
-    does not count as an outage. The page shows the same things as a banner
+    does not count as an outage. An alert is taken away again once it no
+    longer applies: the update was installed, or the NAS is back on the tailnet. The page shows the same things as a banner
     at the top.
   - the page also checks GitHub for a **newer version of this app**, and an
     **Update app** button downloads the package for your model, checks it
