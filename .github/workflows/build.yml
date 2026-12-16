@@ -67,6 +67,9 @@ jobs:
           docker run --rm -v "$PWD":/src:ro php:7.4-cli sh -c
           'php -v | head -1; for f in /src/tailscale/web/*.php; do php -l "$f" || exit 1; done; sh /src/tools/test-host-check.sh'
 
+      - name: Settings page smoke test (fake DOM)
+        run: node tools/test-page.js
+
       - name: Functional tests (busybox container, faked Tailscale and WD tools)
         run: docker run --rm --init -v "$PWD":/src:ro alpine:3.20 sh /src/tools/test-ctl.sh
 

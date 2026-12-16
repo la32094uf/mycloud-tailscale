@@ -208,6 +208,9 @@ docker run --rm --init -v "$PWD":/src:ro alpine:3.20 sh /src/tools/test-ctl.sh
 
 # The host check of the settings API (needs php on the PATH)
 sh tools/test-host-check.sh
+
+# The settings page script against a fake DOM and API
+node tools/test-page.js
 ```
 
 The text on the app page comes from `tailscale/web/desc.template.html`; after
