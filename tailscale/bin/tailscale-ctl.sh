@@ -19,7 +19,8 @@
 #   tailscale-ctl.sh check-app-update       JSON: this app's version vs. the latest GitHub release
 #   tailscale-ctl.sh app-update-bg          download the latest app package from GitHub and reinstall (detached)
 #   tailscale-ctl.sh app-update-status      state|message of the last/current app update
-#   tailscale-ctl.sh notify-check           alert via the My Cloud alert system when an update is due
+#   tailscale-ctl.sh notify-check [ui]      alert via the My Cloud alert system when something is due
+#                                           (ui: an automatic update is started in the background, not awaited)
 #   tailscale-ctl.sh notify-test            send a test alert (bell icon + e-mail if configured)
 #   tailscale-ctl.sh notify-status          JSON about the notification scheduler
 #   tailscale-ctl.sh notify-loop            background scheduler, started by 'start'
@@ -224,8 +225,9 @@ cmd_start() {
     apply_serve
     notify_loop_start
 }
-cmd_stop() {
-    notify_loop_stop
+# Stop only the daemon. Updates and rollbacks use this: they may run inside the
+# notify loop (automatic updates), which must not kill itself halfway.
+stop_daemon() {
     p="$(daemon_pid)"
     if [ -z "$p" ]; then echo "not running"; rm -f "$PIDFILE"; return 0; fi
     kill "$p" 2>/dev/null
@@ -235,6 +237,18 @@ cmd_stop() {
     rm -f "$PIDFILE"
     log "stopped tailscaled pid $p"
     echo "stopped"
+}
+# Stop the app: scheduler and daemon. A running update is given time to finish
+# first, so that Stop (or a reinstall of the app) never lands in the middle of
+# the binary swap; the updater would also restart the daemon behind our back.
+cmd_stop() {
+    w=0
+    while lock_held && [ "$(cat "$UPDATE_LOCK/pid" 2>/dev/null)" != "$$" ] && [ $w -lt 120 ]; do sleep 1; w=$((w+1)); done
+    if lock_held && [ "$(cat "$UPDATE_LOCK/pid" 2>/dev/null)" != "$$" ]; then
+        up="$(cat "$UPDATE_LOCK/pid" 2>/dev/null)"; log "stop: update still running after 120 s, stopping updater $up"
+        [ -n "$up" ] && kill "$up" 2>/dev/null; sleep 1
+    fi
+    notify_loop_stop; stop_daemon
 }
 cmd_status() {
     # Machine-readable status for the settings page.
@@ -272,6 +286,7 @@ cmd_login() {
     rm -f "$keyfile"
     log "login rc=$rc: $(echo "$out" | tail -3 | tr '\n' ' ')"
     echo "$out"
+    [ $rc -eq 0 ] && apply_serve      # the serve setting does not survive a logout
     return $rc
 }
 cmd_login_url() {
@@ -291,7 +306,7 @@ cmd_login_url() {
     echo "pending"
 }
 cmd_login_url_poll() {
-    if [ "$(backend_state)" = Running ]; then rm -f "$LOGIN_OUT"; echo "connected"; return 0; fi
+    if [ "$(backend_state)" = Running ]; then rm -f "$LOGIN_OUT"; load_settings; apply_serve; echo "connected"; return 0; fi
     url="$(grep -o 'https://login.tailscale.com/[A-Za-z0-9/_-]*' "$LOGIN_OUT" 2>/dev/null | head -1)"
     [ -n "$url" ] && echo "$url" || echo "pending"
 }
@@ -300,7 +315,11 @@ cmd_logout() {
     [ -x "$TS" ] || { echo "not installed"; return 0; }
     is_running || die "daemon not running (start it first to log out)"
     wait_for_socket || die "tailscaled did not answer"
-    "$TS" --socket="$SOCK" logout 2>&1
+    "$TS" --socket="$SOCK" logout 2>&1; lrc=$?
+    # A deliberate logout is not an outage: forget that we were connected, so the
+    # daily "logged out" alert stays quiet until the next successful login.
+    [ $lrc -eq 0 ] && notify_state_set LAST_CONNECTED ""
+    return $lrc
 }
 cmd_apply() {
     load_settings
@@ -313,19 +332,23 @@ cmd_apply() {
 # (Tailscale's 100.x range counts as "public"), so 'tailscale serve' proxies tailnet
 # requests to 127.0.0.1:80, which nasAdmin accepts. The serve config lives in
 # tailscaled's state and survives restarts; we only switch it on or off here.
-serve_active() { "$TS" --socket="$SOCK" serve status 2>/dev/null | grep -q "proxy http://127.0.0.1:80"; }
+serve_active() { "$TS" --socket="$SOCK" serve status 2>/dev/null | grep -q "proxy http://127.0.0.1:80\$"; }
+# Bring 'tailscale serve' in line with the setting. Called at start, after a
+# login, on Save and in every scheduler round: a logout drops the serve config.
 apply_serve() {
     [ -x "$TS" ] && is_running || return 0
     if [ "$(bool "$TS_SERVE_DASHBOARD")" = true ]; then
-        serve_active || { "$TS" --socket="$SOCK" serve --bg --http=80 http://127.0.0.1:80 >/dev/null 2>&1 </dev/null && log "dashboard published on the tailnet"; }
-    else
-        serve_active && { "$TS" --socket="$SOCK" serve --http=80 off >/dev/null 2>&1 </dev/null; log "dashboard no longer published on the tailnet"; }
+        serve_active && return 0
+        [ "$(backend_state)" = Running ] || return 0      # only once connected
+        "$TS" --socket="$SOCK" serve --bg --http=80 http://127.0.0.1:80 >/dev/null 2>&1 </dev/null && log "dashboard published on the tailnet"
+    elif serve_active; then
+        "$TS" --socket="$SOCK" serve --http=80 off >/dev/null 2>&1 </dev/null && log "dashboard no longer published on the tailnet"
     fi
     return 0
 }
 cmd_serve_status() {
     load_settings
-    active=false; url=""
+    active=false; url=""; dns=""
     if [ -x "$TS" ] && is_running; then
         serve_active && active=true
         dns="$("$TS" --socket="$SOCK" status --json 2>/dev/null | sed -n '/"Self": {/,/^  }/p' | sed -n 's/.*"DNSName": *"\([^"]*\)".*/\1/p' | head -1)"
@@ -367,15 +390,27 @@ cmd_check_update() {
     load_settings
     cur="$(installed_version)"; lat="$(latest_version)"
     err=""; [ -z "$lat" ] && err="could not reach $PKG_BASE (no internet?)"
-    avail=false; [ -n "$lat" ] && [ "$lat" != "$cur" ] && avail=true
-    printf '{"installed":"%s","latest":"%s","update_available":%s,"channel":"%s","arch":"%s","previous":"%s","error":"%s"}\n' \
-        "$cur" "$lat" "$avail" "$TS_CHANNEL" "$(ts_arch)" "$(prev_version)" "$err"
+    avail=false; [ -n "$lat" ] && version_gt "$lat" "$cur" && avail=true
+    # Installed build newer than this channel's latest (e.g. after switching from unstable):
+    # not an update, but the page may offer to install the channel's version explicitly.
+    older=false; [ -n "$lat" ] && [ -n "$cur" ] && [ "$lat" != "$cur" ] && [ "$avail" = false ] && older=true
+    printf '{"installed":"%s","latest":"%s","update_available":%s,"downgrade_available":%s,"channel":"%s","arch":"%s","previous":"%s","error":"%s"}\n' \
+        "$cur" "$lat" "$avail" "$older" "$TS_CHANNEL" "$(ts_arch)" "$(prev_version)" "$err"
 }
+# The lock is taken and released here, around do_update, so that every way out of
+# do_update frees it. That matters when the update runs inside the long-lived
+# notify loop: an EXIT trap alone would keep the lock until that process ends.
 cmd_update() {
-    load_settings
-    want="${1:-}"
+    case "$(cmd_app_update_status)" in running*) echo "an app update is running; try again in a minute"; return 1 ;; esac
     lock_take || { echo "another update is already running"; return 1; }
     lock_traps
+    do_update "$@"; urc=$?
+    lock_release; lock_untrap
+    return $urc
+}
+do_update() {
+    load_settings
+    want="${1:-}"
     arch="$(ts_arch)"; [ "$arch" = unknown ] && { ustat failed "unsupported CPU: $(uname -m)"; return 1; }
     ustat running "Looking up latest version…"
     if [ -z "$want" ]; then
@@ -396,9 +431,9 @@ cmd_update() {
     ustat running "Verifying checksum…"
     fetch "$PKG_BASE/$TS_CHANNEL/$name.tgz.sha256" "$tgz.sha256" || { ustat failed "could not download checksum"; rm -f "$tgz"; return 1; }
     want_sum="$(cut -d' ' -f1 "$tgz.sha256")"; have_sum="$(sha256_of "$tgz")"
-    case "$want_sum" in *[!0-9a-f]*|'') ustat failed "malformed checksum file"; rm -f "$tgz"; return 1 ;; esac
-    [ -n "$have_sum" ] || { ustat failed "no sha256 tool on this device"; rm -f "$tgz"; return 1; }
-    [ "$want_sum" = "$have_sum" ] || { ustat failed "checksum mismatch"; rm -f "$tgz"; return 1; }
+    case "$want_sum" in *[!0-9a-f]*|'') ustat failed "malformed checksum file"; rm -f "$tgz" "$tgz.sha256"; return 1 ;; esac
+    [ -n "$have_sum" ] || { ustat failed "no sha256 tool on this device"; rm -f "$tgz" "$tgz.sha256"; return 1; }
+    [ "$want_sum" = "$have_sum" ] || { ustat failed "checksum mismatch"; rm -f "$tgz" "$tgz.sha256"; return 1; }
     ustat running "Extracting…"
     # Extract only the two members we need; never let an archive drop other files as root.
     ( cd "$TMP_DIR" && tar xzf "$tgz" "$name/tailscale" "$name/tailscaled" ) || { ustat failed "extract failed"; return 1; }
@@ -414,7 +449,7 @@ cmd_update() {
     fi
     rm -rf "$work" "$tgz" "$tgz.sha256"
     ustat running "Stopping daemon…"
-    cmd_stop >/dev/null
+    stop_daemon >/dev/null
     ustat running "Installing $want…"
     # bin/ may exist but be empty on a first install: always move it aside, or mv would nest bin.new inside it.
     if [ -d "$BIN_DIR" ]; then mv "$BIN_DIR" "$old" || { ustat failed "could not move old binaries aside"; return 1; }; fi
@@ -424,8 +459,23 @@ cmd_update() {
     fi
     if [ -x "$old/tailscaled" ]; then rm -rf "${PREV_DIR:?}"; mv "$old" "$PREV_DIR"; else rm -rf "$old"; fi
     ustat running "Starting daemon…"
-    lock_release; lock_untrap
-    [ -x "$TSD" ] && cmd_start >/dev/null
+    [ -x "$TSD" ] && cmd_start >/dev/null     # we still hold the lock; cmd_start allows its owner
+    # Health check: a release that does not come up on this NAS must not stay installed.
+    if ! wait_for_socket; then
+        log "update: $want did not start"
+        stop_daemon >/dev/null
+        notify_state_set SKIP_VERSION "$want"           # automatic updates will not retry it
+        if [ -n "$cur" ] && [ -x "$PREV_DIR/tailscaled" ]; then
+            bad="${CONF_DIR:?}/bin.bad"; rm -rf "$bad"
+            mv "$BIN_DIR" "$bad" && mv "$PREV_DIR" "$BIN_DIR" && rm -rf "$bad"
+            cmd_start >/dev/null
+            ustat failed "Tailscale $want did not start on this NAS; went back to $cur"
+        else
+            ustat failed "Tailscale $want did not start on this NAS"
+        fi
+        return 1
+    fi
+    [ "$(notify_state SKIP_VERSION)" = "$want" ] && notify_state_set SKIP_VERSION ""
     ustat done "Updated ${cur:-nothing} → $(installed_version)"
 }
 cmd_update_bg() {
@@ -450,7 +500,8 @@ cmd_rollback() {
     [ -x "$PREV_DIR/tailscaled" ] || die "no previous version to roll back to"
     lock_take || die "an update is running"
     lock_traps
-    cmd_stop >/dev/null
+    from="$(installed_version)"
+    stop_daemon >/dev/null
     swap="${TMP_DIR:?}/bin.swap"
     rm -rf "$swap"
     if ! { mv "$BIN_DIR" "$swap" && mv "$PREV_DIR" "$BIN_DIR" && mv "$swap" "$PREV_DIR"; }; then
@@ -458,11 +509,13 @@ cmd_rollback() {
         lock_release; lock_untrap; cmd_start >/dev/null; die "rollback failed, kept $(installed_version)"
     fi
     lock_release; lock_untrap
+    # Remember what was rejected, or automatic updates would reinstall it within hours.
+    [ -n "$from" ] && notify_state_set SKIP_VERSION "$from"
     cmd_start >/dev/null
     ustat done "Rolled back to $(installed_version)"
     echo "rolled back to $(installed_version)"
 }
-cmd_log() { n="${1:-80}"; tail -n "$n" "$DAEMON_LOG" 2>/dev/null; echo "--- tailscale-ctl ---"; tail -n 15 "$CTL_LOG" 2>/dev/null; }
+cmd_log() { n="${1:-80}"; tail -n "$n" "$DAEMON_LOG" 2>/dev/null; echo "--- tailscale-ctl ---"; tail -n 15 "$CTL_LOG" 2>/dev/null; return 0; }
 
 # --- app (package) updates ------------------------------------------------
 app_version() { sed -n 's/^Version:[[:space:]]*\([0-9.]*\).*/\1/p' "$APP_DIR/apkg.rc" | head -1; }
@@ -508,6 +561,7 @@ cmd_app_update_bg() {
 # this skips the dashboard's upload step, which fails now and then on OS5).
 cmd_app_update() {
     cur="$(app_version)"
+    lock_held && { astat failed "a Tailscale update is running; try again in a minute"; return 1; }
     astat running "Looking up the latest release…"
     lat="$(latest_app_version)" || { astat failed "could not reach GitHub"; return 1; }
     version_gt "$lat" "$cur" || { astat done "Already on the latest version ($cur)"; return 0; }
@@ -535,11 +589,13 @@ cmd_app_update() {
     {
         echo '#!/bin/sh'
         echo "cd '$APP_UPLOAD_DIR' || exit 1"
+        echo "rm -f /tmp/upload_apkg_status"        # never read a result left by an earlier install
         echo "upload_apkg -r '$name' -f 1 -g tailscale -m >/dev/null 2>&1"
         echo 'rc="$(cat /tmp/upload_apkg_status 2>/dev/null)"'
         echo "rm -f '$pkg'"
-        echo "if [ \"\$rc\" = 1 ]; then echo \"done|Updated the app from $cur to $lat|\$(date +%s)\" > '$APP_UPDATE_STATUS'"
-        echo "else echo \"failed|WD installer reported status \$rc|\$(date +%s)\" > '$APP_UPDATE_STATUS'; fi"
+        echo "v=\"\$(sed -n 's/^Version:[[:space:]]*\\([0-9.]*\\).*/\\1/p' '$APP_DIR/apkg.rc' 2>/dev/null | head -1)\""
+        echo "if [ \"\$rc\" = 1 ] && [ \"\$v\" = '$lat' ]; then echo \"done|Updated the app from $cur to $lat|\$(date +%s)\" > '$APP_UPDATE_STATUS'"
+        echo "else echo \"failed|WD installer reported status \${rc:-none}, installed version is \${v:-unknown}|\$(date +%s)\" > '$APP_UPDATE_STATUS'; fi"
         echo "rm -f '$helper'"
     } > "$helper"
     chmod 700 "$helper"
@@ -562,7 +618,8 @@ cmd_check_app_update() {
 notify_loop_pid() {
     [ -f "$NOTIFY_PIDFILE" ] || return 1
     p="$(cat "$NOTIFY_PIDFILE" 2>/dev/null)"
-    [ -n "$p" ] && [ -d "/proc/$p" ] && echo "$p"
+    # The pid must really be our loop: after a crash the number can belong to something else.
+    [ -n "$p" ] && [ -d "/proc/$p" ] && grep -q "notify-loop" "/proc/$p/cmdline" 2>/dev/null && echo "$p"
 }
 notify_loop_start() {
     notify_loop_pid >/dev/null && return 0
@@ -571,7 +628,8 @@ notify_loop_start() {
     log "started notify loop pid $!"
 }
 notify_loop_stop() {
-    p="$(notify_loop_pid)"; [ -n "$p" ] && kill "$p" 2>/dev/null
+    p="$(notify_loop_pid)"
+    if [ -n "$p" ]; then pkill -P "$p" 2>/dev/null; kill "$p" 2>/dev/null; fi    # its 'sleep' child too
     rm -f "$NOTIFY_PIDFILE"
 }
 cmd_notify_loop() {
@@ -589,7 +647,7 @@ cmd_notify_loop() {
 send_alert() { # send_alert "text"  (leading space: the firmware pastes %1 right after a full stop)
     # The firmware silently drops the text when it is longer than 124 characters
     # or contains < > &, so keep messages short and plain.
-    msg="$(printf '%s' "$1" | tr -d '<>&' | tr -s ' ' | cut -c1-120)"
+    msg="$(printf '%s' "$1" | tr -d '<>&' | tr -s ' ' | cut -c1-123)"
     if command -v fireAlert >/dev/null 2>&1; then
         # The firmware merges repeated alerts with the same code and then drops the
         # new text, so clear our previous one first: the newest message wins.
@@ -616,7 +674,10 @@ key_expiry_epoch() {
     [ -x "$TS" ] && is_running || return 1
     iso="$("$TS" --socket="$SOCK" status --json 2>/dev/null | sed -n '/"Self": {/,/^  }/p' | sed -n 's/.*"KeyExpiry": *"\([0-9T:Z-]*\)".*/\1/p' | head -1)"
     [ -n "$iso" ] || return 1
-    date -D "%Y-%m-%dT%H:%M:%SZ" -d "$iso" +%s 2>/dev/null
+    e="$(date -u -D "%Y-%m-%dT%H:%M:%SZ" -d "$iso" +%s 2>/dev/null)"     # the timestamp is UTC
+    case "$e" in ''|*[!0-9]*) return 1 ;; esac    # "0001-01-01…" (no expiry) gives a negative or no value
+    [ "$e" -gt 1000000000 ] || return 1
+    echo "$e"
 }
 # Daily alerts about the login itself: logged out / key expired, or key expiring soon.
 notify_login_check() {
@@ -630,7 +691,7 @@ notify_login_check() {
         [ "$left" -le 7 ] || return 0
         last="$(num "$(notify_state LAST_EXPIRY_NOTIFIED)")"
         [ $((now - last)) -ge 86400 ] || return 0
-        send_alert "Tailscale: machine key of this NAS expires in $left day(s). Log in again via Apps / Tailscale or disable key expiry." \
+        alert_once "Tailscale: machine key of this NAS expires in $left day(s). Log in again via Apps / Tailscale or disable key expiry." \
             && notify_state_set LAST_EXPIRY_NOTIFIED "$now" && log "notified: key expires in $left days"
         return 0
     fi
@@ -639,16 +700,19 @@ notify_login_check() {
     case "$state" in NeedsLogin|NeedsMachineAuth) ;; *) return 0 ;; esac
     last="$(num "$(notify_state LAST_LOGIN_NOTIFIED)")"
     [ $((now - last)) -ge 86400 ] || return 0
-    send_alert "Tailscale on this NAS is logged out ($state). Log in again via Apps / Tailscale on the dashboard." \
-        && notify_state_set LAST_LOGIN_NOTIFIED "$now" && log "notified: logged out ($state)"
+    if [ "$state" = NeedsMachineAuth ]; then why="Tailscale on this NAS waits for approval in the Tailscale admin console (Machines)."
+    else why="Tailscale on this NAS is logged out. Log in again via Apps / Tailscale on the dashboard."; fi
+    alert_once "$why" && notify_state_set LAST_LOGIN_NOTIFIED "$now" && log "notified: not connected ($state)"
+    return 0
 }
-cmd_notify_check() {
-    load_settings
-    now="$(date +%s)"
-    notify_state_set LAST_CHECK "$now"
-    auto="$(bool "$TS_AUTO_UPDATE")"
-    [ "$TS_NOTIFY" = off ] && [ "$auto" != true ] && { echo "notifications off"; return 0; }
-    notify_login_check "$now"
+# One alert per round. The firmware keeps a single alert per code, so we clear ours
+# before sending (see send_alert); a second alert in the same round would erase the
+# first. What is deferred is not marked as sent and comes up again next round.
+ALERT_SENT=0
+alert_once() { [ "$ALERT_SENT" = 1 ] && return 2; send_alert "$1" || return 1; ALERT_SENT=1; }
+
+# Tailscale itself: automatic update, or a reminder. Uses now, auto, interval, ui.
+notify_tailscale_check() {
     cur="$(installed_version)"; lat="$(latest_version)"
     [ -z "$lat" ] && { echo "could not fetch latest version"; return 1; }
     bulletin="$(latest_bulletin)"; last_bulletin="$(notify_state LAST_BULLETIN)"
@@ -656,30 +720,32 @@ cmd_notify_check() {
     # mentioned in an alert, so one seen while still up to date is not forgotten.
     [ -n "$bulletin" ] && [ -z "$last_bulletin" ] && { notify_state_set LAST_BULLETIN "$bulletin"; last_bulletin="$bulletin"; }
     new_bulletin=false; [ -n "$bulletin" ] && [ "$bulletin" != "$last_bulletin" ] && new_bulletin=true
-    case "$TS_NOTIFY" in daily) interval=86400 ;; weekly) interval=604800 ;; *) interval=2592000 ;; esac
-    # This app itself: a newer package on GitHub gets its own reminder at the same cadence.
-    acur="$(app_version)"; alat="$(latest_app_version)"
-    if [ -n "$alat" ] && version_gt "$alat" "$acur"; then
-        alast="$(num "$(notify_state LAST_APP_NOTIFIED)")"
-        if [ $((now - alast)) -ge "$interval" ] || [ "$(notify_state LAST_APP_NOTIFIED_VERSION)" != "$alat" ]; then
-            if send_alert "Tailscale app $alat is out (you have $acur). Open Apps / Tailscale on the dashboard and press Update app."; then
-                notify_state_set LAST_APP_NOTIFIED "$now"; notify_state_set LAST_APP_NOTIFIED_VERSION "$alat"; log "notified app update $acur -> $alat"
-            fi
-        fi
-    fi
     if [ "$lat" = "$cur" ]; then echo "up to date ($cur)"; return 0; fi
+    # Installed version newer than the channel's latest (unstable build, channel switched): nothing to do.
+    if [ -n "$cur" ] && ! version_gt "$lat" "$cur"; then echo "installed $cur is newer than $lat"; return 0; fi
     # Automatic Tailscale updates: install a newer release right away and report the result.
-    if [ "$auto" = true ] && [ -n "$cur" ] && version_gt "$lat" "$cur" && ! lock_held; then
-        log "auto-update: $cur -> $lat"
-        if cmd_update "$lat" >/dev/null 2>&1 && [ "$(installed_version)" = "$lat" ]; then
+    if [ "$auto" = true ] && [ -n "$cur" ]; then
+        if [ "$lat" = "$(notify_state SKIP_VERSION)" ]; then echo "automatic update to $lat skipped: it was rolled back or did not start before"; return 0; fi
+        if lock_held; then echo "an update is already running"; return 0; fi
+        # From the page: do not hold the request open for a whole download.
+        if [ "$ui" = ui ]; then cmd_update_bg "$lat" >/dev/null; echo "automatic update started"; return 0; fi
+        was="$cur"
+        log "auto-update: $was -> $lat"
+        # As a child process: it has its own lock and traps, and nothing it does can take this loop down.
+        sh "$SELF" update "$lat" >/dev/null 2>&1
+        if [ "$(installed_version)" = "$lat" ] && is_running; then
             extra=""; $new_bulletin && extra=" Security bulletin $bulletin."
-            send_alert "Tailscale on this NAS was updated automatically from $cur to $lat.$extra"
+            send_alert "Tailscale on this NAS was updated automatically from $was to $lat.$extra" && ALERT_SENT=1
             [ -n "$bulletin" ] && notify_state_set LAST_BULLETIN "$bulletin"
             notify_state_set LAST_NOTIFIED "$now"; notify_state_set LAST_NOTIFIED_VERSION "$lat"
-            echo "auto-updated $cur -> $lat"; return 0
+            echo "auto-updated $was -> $lat"; return 0
         fi
-        send_alert "Tailscale automatic update $cur to $lat failed on this NAS. See Apps / Tailscale for details."
         log "auto-update failed: $(cmd_update_status)"
+        # The update is retried every round; report a failure at most once a day.
+        if [ $((now - $(num "$(notify_state LAST_AUTO_FAIL)"))) -ge 86400 ]; then
+            send_alert "Tailscale automatic update $was to $lat failed on this NAS. See Apps / Tailscale for details." \
+                && { notify_state_set LAST_AUTO_FAIL "$now"; ALERT_SENT=1; }
+        fi
         echo "auto-update failed"; return 1
     fi
     [ "$TS_NOTIFY" = off ] && { echo "update $cur -> $lat available, reminders off"; return 0; }
@@ -690,13 +756,45 @@ cmd_notify_check() {
     fi
     [ -z "$reason" ] && { echo "update $cur -> $lat available, reminder not due yet"; return 0; }
     text="Tailscale $lat is out (NAS has ${cur:-?}). Open Apps / Tailscale and press Update now. $reason"
-    if send_alert "$text"; then
+    alert_once "$text"; arc=$?
+    if [ $arc -eq 0 ]; then
         notify_state_set LAST_NOTIFIED "$now"; notify_state_set LAST_NOTIFIED_VERSION "$lat"
         [ -n "$bulletin" ] && notify_state_set LAST_BULLETIN "$bulletin"
         log "notified: $text"; echo "notified: $text"
-    else
-        echo "alert failed"; return 1
+    elif [ $arc -eq 2 ]; then echo "update $cur -> $lat available; its alert follows in the next round"
+    else echo "alert failed"; return 1
     fi
+}
+# This app itself: a newer package on GitHub gets its own reminder at the same cadence.
+notify_app_check() {
+    acur="$(app_version)"; alat="$(latest_app_version)"
+    [ -n "$alat" ] && version_gt "$alat" "$acur" || return 0
+    alast="$(num "$(notify_state LAST_APP_NOTIFIED)")"
+    if [ $((now - alast)) -ge "$interval" ] || [ "$(notify_state LAST_APP_NOTIFIED_VERSION)" != "$alat" ]; then
+        if alert_once "Tailscale app $alat is out (you have $acur). Open Apps / Tailscale on the dashboard and press Update app."; then
+            notify_state_set LAST_APP_NOTIFIED "$now"; notify_state_set LAST_APP_NOTIFIED_VERSION "$alat"
+            log "notified app update $acur -> $alat"; echo "notified: Tailscale app $alat is out"
+        fi
+    fi
+    return 0
+}
+cmd_notify_check() {
+    ui="${1:-}"
+    load_settings
+    now="$(date +%s)"
+    notify_state_set LAST_CHECK "$now"
+    apply_serve                      # a logout drops the serve config; keep it in step with the setting
+    auto="$(bool "$TS_AUTO_UPDATE")"
+    [ "$TS_NOTIFY" = off ] && [ "$auto" != true ] && { echo "notifications off"; return 0; }
+    ALERT_SENT=0
+    case "$TS_NOTIFY" in daily) interval=86400 ;; weekly) interval=604800 ;; *) interval=2592000 ;; esac
+    # "Remind me: never" silences reminders (login, app, Tailscale); with automatic
+    # updates on, only the result of an automatic update is still reported.
+    # Order = priority: connection problems, then Tailscale, then this app.
+    [ "$TS_NOTIFY" = off ] || notify_login_check "$now"
+    notify_tailscale_check; trc=$?
+    [ "$TS_NOTIFY" = off ] || notify_app_check
+    return $trc
 }
 cmd_notify_test() {
     send_alert "Tailscale app test alert (not an update). If you read this in your mailbox the alerts work." && echo "test alert sent"
@@ -730,7 +828,7 @@ case "${1:-}" in
     update-status) cmd_update_status ;;
     rollback) cmd_rollback ;;
     log) cmd_log "${2:-80}" ;;
-    notify-check) cmd_notify_check ;;
+    notify-check) cmd_notify_check "${2:-}" ;;
     notify-test) cmd_notify_test ;;
     notify-loop) cmd_notify_loop ;;
     notify-status) cmd_notify_status ;;

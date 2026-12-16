@@ -20,7 +20,8 @@ DL2100, Mirror Gen2) with a settings page inside the My Cloud dashboard.
     has a NAT table; the page tells you), plus free-form extra flags
   - optionally **install Tailscale updates automatically**: the background
     check (every 6 hours) installs a newer release and alerts you that it did,
-    or that it failed; roll back stays available
+    or that it failed. A release that does not start on your NAS is undone
+    at once, and a version you rolled back from is not installed again
   - **update the Tailscale binaries in place** when a new release is out
     (HTTPS only, SHA-256 checked against the checksum pkgs.tailscale.com
     publishes) and one-click **roll back** to the previous version.
@@ -33,7 +34,9 @@ DL2100, Mirror Gen2) with a settings page inside the My Cloud dashboard.
     and an update is available, a daily alert when the NAS has dropped off the
     tailnet (logged out or machine key expired) or the machine key expires
     within a week, and an alert when a newer version of this app is on GitHub.
-    The page shows the same things as a banner at the top.
+    At most one alert per check, the most urgent first. Logging out yourself
+    does not count as an outage. The page shows the same things as a banner
+    at the top.
   - the page also checks GitHub for a **newer version of this app**, and an
     **Update app** button downloads the package for your model, checks it
     against the release's SHA256SUMS and installs it with WD's own installer
@@ -194,6 +197,17 @@ chmod +x mksapkg-OS5 && ./build.sh MyCloudEX2Ultra
 
 # Try changes without rebuilding: copy tailscale/ over the installed app
 scp -r tailscale/. root@nas:/mnt/HD/HD_a2/Nas_Prog/tailscale/
+```
+
+Tests, all run by CI on every push:
+
+```
+# The script and the install/upgrade/uninstall scripts, in a busybox container with
+# faked curl, tailscale, tailscaled and WD tools (about 200 checks)
+docker run --rm --init -v "$PWD":/src:ro alpine:3.20 sh /src/tools/test-ctl.sh
+
+# The host check of the settings API (needs php on the PATH)
+sh tools/test-host-check.sh
 ```
 
 The text on the app page comes from `tailscale/web/desc.template.html`; after

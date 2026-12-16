@@ -16,7 +16,7 @@ $APP_DIR  = dirname(dirname(realpath(__FILE__)));
 $CTL      = $APP_DIR . '/bin/tailscale-ctl.sh';
 $CONF_DIR = dirname($APP_DIR) . '/tailscale_conf';
 $SETTINGS = $CONF_DIR . '/settings.conf';
-$APP_VERSION = '1.0.21';
+$APP_VERSION = '1.0.22';
 if (preg_match('/^Version:\s*(\S+)/m', @file_get_contents($APP_DIR . '/apkg.rc'), $m)) $APP_VERSION = $m[1];
 
 $SETTING_KEYS = [
@@ -72,7 +72,7 @@ function own_names() {
     global $CONF_DIR;
     $ts = $CONF_DIR . '/bin/tailscale';
     if (is_executable($ts)) {
-        exec(escapeshellarg($ts) . ' --socket=/var/run/tailscale/tailscaled.sock status --json 2>/dev/null', $js);
+        exec(escapeshellarg($ts) . ' --socket=/var/run/tailscale/tailscaled.sock status --json --peers=false 2>/dev/null', $js);
         $self = preg_replace('/^.*?"Self": \{(.*?)\n  \}.*$/s', '$1', implode("\n", $js));
         if (preg_match('/"DNSName": *"([A-Za-z0-9.-]+)"/', $self, $m)) {
             $dns = strtolower(rtrim($m[1], '.'));
@@ -86,7 +86,7 @@ function own_names() {
 // Local DNS suffixes: well-known private ones plus whatever the router hands out
 // (search/domain in resolv.conf, e.g. "attlocal.net", "home", "speedport.ip").
 function local_suffixes() {
-    $sfx = ['lan', 'local', 'localdomain', 'home', 'home.arpa', 'internal', 'intranet', 'private', 'corp', 'box', 'fritz.box', 'router', 'gateway'];
+    $sfx = ['lan', 'local', 'localdomain', 'home', 'home.arpa', 'internal', 'intranet', 'private', 'corp', 'fritz.box', 'router', 'gateway'];   // not bare "box": that is a public TLD
     foreach (@file('/etc/resolv.conf', FILE_IGNORE_NEW_LINES) ?: [] as $l) {
         if (preg_match('/^\s*(search|domain)\s+(.+)$/', $l, $m)) {
             foreach (preg_split('/\s+/', trim($m[2])) as $d) {
@@ -101,6 +101,42 @@ function local_suffixes() {
 if (!function_exists('resolve_ipv4')) {
     function resolve_ipv4($host) { $a = @gethostbynamel($host); return is_array($a) ? $a : []; }
 }
+// The dashboard's own public name, as the firmware itself hands it to browsers:
+// nasAdmin serves {"redirect_url":"https://device-local-<id>.remotewd.com:8543"} on
+// loopback. Asking it needs no DNS (routers with rebind protection drop such names)
+// and ties the name to this device's own id. Cached briefly in the root-only tmp dir.
+if (!function_exists('nas_redirect_host')) {
+    // GET a small page from nasAdmin on loopback. allow_url_fopen is off on OS5, so use
+    // the curl extension, or a plain socket when that is missing.
+    function loopback_get($path) {
+        if (function_exists('curl_init')) {
+            $c = curl_init('http://127.0.0.1' . $path);
+            curl_setopt_array($c, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 3, CURLOPT_CONNECTTIMEOUT => 2, CURLOPT_FOLLOWLOCATION => false]);
+            $body = curl_exec($c); curl_close($c);
+            return is_string($body) ? $body : '';
+        }
+        $f = @fsockopen('127.0.0.1', 80, $en, $es, 2);
+        if (!$f) return '';
+        stream_set_timeout($f, 3);
+        fwrite($f, "GET $path HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        $raw = stream_get_contents($f); fclose($f);
+        $pos = strpos((string)$raw, "\r\n\r\n");
+        return $pos === false ? '' : substr($raw, $pos + 4);
+    }
+    function nas_redirect_host() {
+        global $CONF_DIR;
+        $cache = $CONF_DIR . '/tmp/redirect_host';
+        if (is_file($cache) && !is_link($cache) && time() - filemtime($cache) < 600) {
+            $h = trim((string)@file_get_contents($cache));
+            if ($h !== '') return $h;
+        }
+        $j = json_decode(loopback_get('/nas/v1/locale'), true);
+        $h = is_array($j) && isset($j['redirect_url']) ? strtolower((string)parse_url((string)$j['redirect_url'], PHP_URL_HOST)) : '';
+        if (!preg_match('/^device-local-[0-9a-f-]+\.remotewd\.com$/D', $h)) return '';
+        if (is_dir($CONF_DIR . '/tmp')) { @file_put_contents($cache, $h); @chmod($cache, 0600); }   // only a real answer is cached
+        return $h;
+    }
+}
 // Is this Host header really this NAS? Guards against DNS rebinding, where a page on
 // attacker.example re-points its own name at the NAS: such requests always carry a
 // public DNS name. (The dashboard login cookie is the main barrier; this is extra.)
@@ -112,12 +148,14 @@ function host_matches($host) {
     $names = own_names();
     if (in_array($host, $names, true)) return true;
     // OS5 firmware sends every browser to https://device-local-<device id>.remotewd.com:8543/,
-    // a name WD registers per device that points at the NAS's LAN address. WD, not a
-    // third party, controls that zone; accept the name only while it still resolves to
-    // one of this NAS's own addresses (anything else, e.g. a relay name, stays refused).
-    // Loopback never counts: WD registers the LAN address, and 127.x would be the
-    // visitor's own machine, not this NAS.
+    // a name WD registers per device that points at the NAS's LAN address. Accept it when
+    // it is the very name this NAS's own firmware announces. Fallback for firmware without
+    // that endpoint: WD, not a third party, controls the zone, so accept the name while it
+    // still resolves to one of this NAS's own addresses (anything else, e.g. a relay name,
+    // stays refused). Loopback never counts: WD registers the LAN address, and 127.x would
+    // be the visitor's own machine, not this NAS.
     if (preg_match('/^device-local-[0-9a-f-]+\.remotewd\.com$/D', $host)) {
+        if ($host === nas_redirect_host()) return true;
         $ips = array_filter(resolve_ipv4($host), function ($ip) { return strpos($ip, '127.') !== 0; });
         return (bool)array_intersect($ips, $names);
     }
@@ -291,8 +329,9 @@ switch ($action) {
         out(['ok' => $rc === 0, 'output' => $o]);
 
     case 'notify_check':
-        [$rc, $o] = ctl(['notify-check'], 60);
-        out(['ok' => $rc === 0, 'output' => $o]);
+        // 'ui': an automatic update is started in the background instead of awaited here.
+        [$rc, $o] = ctl(['notify-check', 'ui'], 60);
+        out(['ok' => $rc === 0, 'output' => $o, 'update_started' => strpos($o, 'automatic update started') !== false]);
 
     case 'rollback':
         [$rc, $o] = ctl(['rollback'], 90);

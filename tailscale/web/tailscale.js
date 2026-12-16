@@ -46,9 +46,17 @@
     });
   }
 
+  // While something runs, every control is off; afterwards each one gets its real state back.
+  var isBusy = false;
   function busy(on) {
-    root.querySelectorAll('button').forEach(function (b) { if (!b.dataset.keep) b.disabled = on; });
-    if (!on) refreshUpdateButtons();
+    isBusy = on;
+    root.querySelectorAll('button, input[type=checkbox], select').forEach(function (el) { el.disabled = on; });
+    if (!on) restoreControls();
+  }
+  function restoreControls() {
+    refreshUpdateButtons();
+    $('ts-rollback-btn').disabled = !(lastStatus && lastStatus.previous_version);
+    if (lastStatus && lastStatus.nat === false) form.elements['TS_ADVERTISE_EXIT_NODE'].disabled = true;
   }
 
   // ---- status -----------------------------------------------------------
@@ -82,9 +90,10 @@
       $('ts-health').innerHTML = health.length ? '<span class="ts-warn">' + health.map(esc).join('<br>') + '</span>' : (state === 'Running' ? 'OK' : '–');
       $('ts-upd-current').textContent = s.installed_version || '–';
       $('ts-upd-prev').textContent = s.previous_version || '–';
-      $('ts-rollback-btn').disabled = !s.previous_version;
+      lastStatus = s;
+      if (!isBusy) $('ts-rollback-btn').disabled = !s.previous_version;
       loginBanner(s);
-      lastStatus = s; loginCard(s);
+      loginCard(s);
       return s;
     }).catch(function (e) { toast(e.message, true); });
   }
@@ -114,7 +123,7 @@
       toast(r.ok ? 'Connected to Tailscale.' : ('Login failed: ' + r.output), !r.ok);
       if (!r.ok) loginMsg('Login failed: ' + r.output);
     }).catch(function (e) { toast(e.message, true); loginMsg(e.message); })
-      .then(function () { busy(false); return loadStatus(); });
+      .then(function () { busy(false); loadServe(); return loadStatus(); });
   });
 
   var urlPoll;
@@ -131,7 +140,7 @@
       urlPoll = setInterval(function () {
         if (!alive()) { clearInterval(urlPoll); return; }
         api('login_url_poll').then(function (p) {
-          if (p.connected) { clearInterval(urlPoll); $('ts-loginurl').textContent = 'Connected.'; loadStatus(); }
+          if (p.connected) { clearInterval(urlPoll); $('ts-loginurl').textContent = 'Connected.'; loadStatus(); loadServe(); }
           else if (p.url) { clearInterval(urlPoll); showLoginUrl(p.url); }
           else if (++tries > 30) { clearInterval(urlPoll); $('ts-loginurl').textContent = 'No link received. Check the log below.'; }
         });
@@ -174,7 +183,10 @@
 
   // ---- updates ----------------------------------------------------------
   function refreshUpdateButtons() {
-    $('ts-update-btn').disabled = !(lastUpdate && lastUpdate.update_available);
+    var b = $('ts-update-btn');
+    var older = !!(lastUpdate && lastUpdate.downgrade_available);
+    b.disabled = isBusy || !(lastUpdate && (lastUpdate.update_available || older));
+    b.textContent = older ? 'Install ' + lastUpdate.latest : 'Update now';
   }
   $('ts-check-btn').addEventListener('click', function () {
     busy(true); $('ts-upd-latest').textContent = 'checking…';
@@ -182,7 +194,9 @@
       lastUpdate = r;
       $('ts-upd-current').textContent = r.installed || '–';
       $('ts-upd-latest').textContent = (r.latest || 'unknown') + ' (' + r.channel + ', ' + r.arch + ')';
-      toast(r.update_available ? 'Update available: ' + r.latest : 'You are on the latest version.');
+      toast(r.update_available ? 'Update available: ' + r.latest
+        : r.downgrade_available ? 'Installed ' + r.installed + ' is newer than the latest on the ' + r.channel + ' channel (' + r.latest + '). You can install ' + r.latest + ' if you want to go back.'
+        : 'You are on the latest version.');
     }).catch(function (e) { toast(e.message, true); $('ts-upd-latest').textContent = '–'; })
       .then(function () { busy(false); });
   });
@@ -207,8 +221,10 @@
     }, 2000);
   }
   $('ts-update-btn').addEventListener('click', function () {
-    if (!lastUpdate || !lastUpdate.update_available) return;
-    if (!window.confirm('Update Tailscale ' + lastUpdate.installed + ' → ' + lastUpdate.latest + '? The connection drops for a few seconds.')) return;
+    if (!lastUpdate || !(lastUpdate.update_available || lastUpdate.downgrade_available)) return;
+    var q = lastUpdate.update_available ? 'Update Tailscale ' + lastUpdate.installed + ' → ' + lastUpdate.latest + '?'
+      : 'Replace Tailscale ' + lastUpdate.installed + ' by the older ' + lastUpdate.latest + '?';
+    if (!window.confirm(q + ' The connection drops for a few seconds.')) return;
     busy(true); $('ts-upd-log').textContent = '';
     api('update', { version: lastUpdate.latest }).then(watchUpdate).catch(function (e) { busy(false); toast(e.message, true); });
   });
@@ -253,9 +269,11 @@
   });
   $('ts-notify-check-btn').addEventListener('click', function () {
     busy(true);
-    api('notify_check', {}).then(function (r) { toast(r.output || 'checked', !r.ok); })
-      .catch(function (e) { toast(e.message, true); })
-      .then(function () { busy(false); return loadNotify(); });
+    api('notify_check', {}).then(function (r) {
+      toast(r.output || 'checked', !r.ok);
+      if (r.update_started) { $('ts-upd-log').textContent = ''; watchUpdate(); return 'watching'; }
+    }).catch(function (e) { toast(e.message, true); })
+      .then(function (w) { if (w !== 'watching') busy(false); return loadNotify(); });
   });
 
   // ---- log --------------------------------------------------------------
@@ -274,7 +292,14 @@
     b.className = 'ts-banner' + (red ? ' ts-banner-red' : '');
     b.innerHTML = keys.map(function (k) { return '<div>' + bannerParts[k].html + '</div>'; }).join('');
     b.style.display = '';
+    // The banner is rebuilt on every change, so buttons in it are new elements each time:
+    // keep their busy state here and handle their clicks with one listener on the banner.
+    if (isBusy) b.querySelectorAll('button').forEach(function (el) { el.disabled = true; });
   }
+  $('ts-banner').addEventListener('click', function (e) {
+    var t = e.target;
+    if (t && t.id === 'ts-app-update-btn' && !t.disabled) startAppUpdate();
+  });
   function setBanner(key, html, red) { if (html) bannerParts[key] = { html: html, red: !!red }; else delete bannerParts[key]; renderBanner(); }
 
   // Login card: compact when connected, full instructions otherwise.
@@ -288,6 +313,7 @@
     $('ts-login-show-btn').textContent = loginFormRequested ? 'Hide login options' : 'Log in with another account…';
     if (connected) {
       var users = st.User || {}; var u = users[self.UserID] || {};
+      if (!u.LoginName) Object.keys(users).forEach(function (k) { if (String(users[k].ID) === String(self.UserID)) u = users[k]; });
       $('ts-login-user').textContent = u.LoginName || (st.CurrentTailnet && st.CurrentTailnet.Name) || 'your tailnet';
       var exp = self.KeyExpiry ? new Date(self.KeyExpiry) : null;
       $('ts-login-expiry').textContent = exp && exp.getFullYear() > 2000 ? ' · machine key valid until ' + exp.toLocaleDateString() : ' · key expiry disabled';
@@ -308,7 +334,7 @@
       setBanner('login', '<strong>Tailscale is logged out.</strong> This NAS is not reachable through your tailnet until you log in again: paste a new auth key below or use the browser login link. If you did not log out yourself, the machine key has probably expired (see the Login section).', true);
     } else if (state === 'NeedsMachineAuth') {
       setBanner('login', '<strong>Waiting for approval.</strong> Approve this machine in the Tailscale admin console (Machines) to finish connecting.', false);
-    } else if (state === 'Running' && self.KeyExpiry) {
+    } else if (state === 'Running' && self.KeyExpiry && new Date(self.KeyExpiry).getFullYear() > 2000) {
       var days = (new Date(self.KeyExpiry) - new Date()) / 86400000;
       if (days < 14) {
         setBanner('login', '<strong>Machine key expires ' + (days < 1 ? 'today' : 'in ' + Math.floor(days) + ' days') + '</strong> (' + esc(new Date(self.KeyExpiry).toLocaleDateString()) + '). After that the NAS drops off your tailnet until you log in again. To avoid this, open the machine in the <a href="https://login.tailscale.com/admin/machines" target="_blank" rel="noopener">Tailscale admin console</a> and choose "Disable key expiry", or log in again with a new auth key.', days < 3);
@@ -324,14 +350,21 @@
       if (r.enabled && r.active && r.url) el.innerHTML = 'Dashboard URL on your tailnet: <a href="' + esc(r.url) + '" target="_blank" rel="noopener">' + esc(r.url) + '</a> (from any device where Tailscale is connected; MagicDNS must be on). Use this short name: browsers force HTTPS for the long ' + esc(r.fqdn || '…ts.net') + ' name, and this proxy is plain HTTP inside the already encrypted tailnet.';
       else if (r.enabled) el.textContent = 'Enabled; it becomes active once Tailscale is connected.';
       else el.textContent = '';
+      return r;
     }).catch(function (e) { $('ts-serve-info').textContent = e.message; });
   }
   $('ts-serve').addEventListener('change', function () {
     var on = $('ts-serve').checked;
     busy(true);
-    api('save_settings', { TS_SERVE_DASHBOARD: on ? '1' : '0' }).then(function () { toast(on ? 'Dashboard published on your tailnet.' : 'Dashboard no longer published on the tailnet.'); })
+    api('save_settings', { TS_SERVE_DASHBOARD: on ? '1' : '0' }).then(function () { return loadServe(); })
+      .then(function (r) {
+        // Report what really happened, not what was asked for.
+        if (!on) toast('Dashboard no longer published on the tailnet.');
+        else if (r && r.active) toast('Dashboard published on your tailnet.');
+        else toast('Saved. The dashboard is published as soon as Tailscale is connected.');
+      })
       .catch(function (e) { toast(e.message, true); })
-      .then(function () { busy(false); return loadServe(); });
+      .then(function () { busy(false); });
   });
 
   // ---- in-place app update ---------------------------------------------
@@ -339,21 +372,25 @@
     if (!window.confirm('Update this app now? Tailscale restarts for a few seconds and the page reloads when the update is done.')) return;
     busy(true);
     api('app_update', {}).then(function (r) {
-      if (!r.ok) { busy(false); toast(r.output || 'Could not start the update', true); return; }
+      if (!r.ok && !/already running/.test(r.output || '')) { busy(false); toast(r.output || 'Could not start the update', true); return; }
       watchAppUpdate();
     }).catch(function (e) { busy(false); toast(e.message, true); });
   }
+  var appUpdating = false;
   function watchAppUpdate() {
-    var polls = 0, last = '';
-    setBanner('app', '<strong>Updating this app…</strong> <span id="ts-app-upd-msg">starting</span>', false);
+    var polls = 0, last = null;
+    appUpdating = true; busy(true);
+    function show(msg) { setBanner('app', '<strong>Updating this app…</strong> ' + esc(msg), false); }
+    show('starting');
     var t = setInterval(function () {
       if (!alive()) { clearInterval(t); return; }
-      if (++polls > 150) { clearInterval(t); busy(false); setBanner('app', '<strong>The app update is taking long.</strong> Reload the page in a minute to see the result.', true); return; }
+      // The server gives up after 10 minutes; wait a little longer than that.
+      if (++polls > 320) { clearInterval(t); appUpdating = false; busy(false); setBanner('app', '<strong>The app update is taking long.</strong> Reload the page in a minute to see the result.', true); return; }
       // During the reinstall the page's own files are briefly missing: ignore errors and keep polling.
       api('app_update_status').then(function (r) {
-        var m = $('ts-app-upd-msg'); if (m && r.message !== last) { m.textContent = r.message; last = r.message; }
         if (r.state === 'done') { clearInterval(t); setBanner('app', '<strong>' + esc(r.message) + '.</strong> Reloading…', false); setTimeout(function () { location.reload(); }, 2500); }
-        else if (r.state === 'failed') { clearInterval(t); busy(false); setBanner('app', '<strong>App update failed:</strong> ' + esc(r.message) + '. You can still install the .bin manually via Apps → Install an app manually.', true); }
+        else if (r.state === 'failed') { clearInterval(t); appUpdating = false; busy(false); setBanner('app', '<strong>App update failed:</strong> ' + esc(r.message) + '. You can still install the .bin manually via Apps → Install an app manually.', true); }
+        else if (r.message !== last) { last = r.message; show(r.message); }
       }).catch(function () {});
     }, 2000);
   }
@@ -364,18 +401,17 @@
       var el = $('ts-app-update');
       if (r.update_available) {
         el.textContent = 'newer app version available: ' + r.latest;
+        if (appUpdating) return;      // the progress banner is showing; do not replace it
         setBanner('app', '<strong>New version of this app: ' + esc(r.latest) + '</strong> (you have ' + esc(r.installed) + '). <button class="ts-btn ts-primary" id="ts-app-update-btn">Update app</button><br><small>Downloads the package for your model from GitHub, checks it and installs it. Your login and settings are kept. Manual alternative: <a href="' + esc(r.url) + '" target="_blank" rel="noopener">download the .bin</a> and use Apps → Install an app manually.</small>', false);
-        var btn = $('ts-app-update-btn');
-        if (btn) { btn.dataset.keep = '1'; btn.addEventListener('click', startAppUpdate); }
       } else {
         el.textContent = 'app is up to date';
-        setBanner('app', null);
+        if (!appUpdating) setBanner('app', null);
       }
     }).catch(function (e) { $('ts-app-update').textContent = 'app update check: ' + e.message; });
   }
 
   // ---- boot -------------------------------------------------------------
-  api('app_update_status').then(function (r) { if (r.state === 'running') { busy(true); watchAppUpdate(); } }).catch(function () {});
+  api('app_update_status').then(function (r) { if (r.state === 'running') watchAppUpdate(); }).catch(function () {});
   loadStatus().then(function (s) {
     // If an update/download was in flight when the page opened, keep following it.
     if (s && s.updating) { $('ts-upd-log').textContent = ''; watchUpdate(); }

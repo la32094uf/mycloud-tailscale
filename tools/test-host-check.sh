@@ -19,6 +19,9 @@ WD_OK=device-local-0b5c3a52-1e1b-4c8e-9a7d-2f6e5d4c3b2a.remotewd.com
 WD_ELSEWHERE=device-local-9f8e7d6c-5b4a-4c3d-8e2f-1a0b9c8d7e6f.remotewd.com
 WD_LOOPBACK=device-local-7a6b5c4d-3e2f-4a1b-9c8d-7e6f5a4b3c2d.remotewd.com
 WD_UNREGISTERED=device-local-00000000-0000-0000-0000-000000000000.remotewd.com
+# The name the NAS's own firmware announces (api.php asks nasAdmin on loopback; stubbed
+# here). It has no DNS record at all, as behind a router with DNS-rebind protection.
+WD_ANNOUNCED=device-local-5e4d3c2b-1a0f-4e9d-8c7b-6a5f4e3d2c1b.remotewd.com
 
 check() { # check HOST expect(allow|deny)
     out="$(env ${ENVMODE:-} "$PHP" -r '
@@ -28,10 +31,11 @@ check() { # check HOST expect(allow|deny)
                      $a[4] => ["203.0.113.7"], $a[5] => ["127.0.0.1"]];
             return $fake[$h] ?? (@gethostbynamel($h) ?: []);
         }
+        function nas_redirect_host() { return $GLOBALS["argv"][6]; }
         $_SERVER = ["REQUEST_METHOD"=>"POST","HTTP_X_REQUESTED_WITH"=>"XMLHttpRequest",
                     "HTTP_HOST"=>$argv[1],"HTTP_ORIGIN"=>"http://".$argv[1],"SERVER_ADDR"=>"192.0.2.61"];
         $_GET["action"] = "notify_status_probe";
-        include $argv[2];' "$1" "$API" "$WD_OK" "$WD_ELSEWHERE" "$WD_LOOPBACK" 2>&1)"
+        include $argv[2];' "$1" "$API" "$WD_OK" "$WD_ELSEWHERE" "$WD_LOOPBACK" "$WD_ANNOUNCED" 2>&1)"
     # An accepted request falls through to the action switch ("unknown action"); anything
     # else means php did not run the check at all, which must not count as "allow".
     case "$out" in *"does not recognise"*) got=deny ;; *"unknown action"*) got=allow ;; *) got=error ;; esac
@@ -55,6 +59,8 @@ for ENVMODE in "" "-i"; do
     esac
     check "$WD_OK" allow
     check "$WD_OK:8543" allow
+    check "$WD_ANNOUNCED:8543" allow       # announced by the firmware, no DNS needed
+    check "$HOST_NAME.box" deny            # .box is a public TLD
     check evil.example deny
     check "$HOST_NAME.evil.example" deny
     check "nas.attacker.example" deny
